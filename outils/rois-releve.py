@@ -15,7 +15,9 @@ en quittant :
   2  « Vous avez tue le <roi> » ;
   3  « Vous ciblez Ossements » (un roi mort la, le nom ne se lit que sur
      place : Ludo pose alors un drapeau a son nom).
-Le journal du jeu (log_<perso>.txt) donne en plus, depuis le 17/11/2026,
+Le journal du jeu (log_<perso>.txt) donnait en plus, du 17/11 au 19/12/2026
+(depuis le 20/12, le client n'a plus io : PadUI le note dans la memoire, nom
+"<roi>@<age en secondes>"),
   4  l'examen des ossements : « ces restes sont ceux d'un Timketh mort voici
      environ 12 heure(s) » (le roi et l'heure de sa mort, a une heure pres).
      Le jeu ne l'ecrit pas lui-meme : PadUI (padui_mobmap.lua) le recopie
@@ -67,7 +69,15 @@ def lire_icfg(chemin):
             v = (val(base + f"NAME:{b}") or 0) & 0xFFFFFFFF
             octets += struct.pack("<I", v)
         nom = octets[:n].decode("utf-8", "replace")
-        notes.append({"t": t, "k": k, "nom": nom, "x": val(base + "X") or 0, "y": val(base + "Y") or 0})
+        note = {"t": t, "k": k, "nom": nom, "x": val(base + "X") or 0, "y": val(base + "Y") or 0}
+        if k == 4:
+            # L'examen des ossements (PadUI, 20/12/2026 : le client n'a plus io,
+            # plus de ligne dans le journal) : "<roi>@<age en s>", t = l'examen.
+            roi, _, age = nom.partition("@")
+            if not roi or not age.isdigit():
+                continue
+            note.update(t=t - int(age), nom=roi, examen=t)
+        notes.append(note)
     return notes
 
 
@@ -115,11 +125,13 @@ GROUPE = 300             # s : deux lignes de combat plus espacees = deux combat
 APRES_MORT = 180         # s : signe de mort au plus tard apres le dernier coup
 LIGNE = re.compile(r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d) \(([^)]*)\) \* (.*)$")
 REGION = re.compile(r"^Vous êtes (?:dans|sur|à|au|aux|en) (.+?)\.")
-VERSION_CACHE = 3        # 2 : ossements et regions ; 3 : examen des ossements (17/11) ; autre = tout relire
+VERSION_CACHE = 4        # 2 : ossements et regions ; 3 : examen des ossements (17/11) ; 4 : examen "moins d'1 heure" (22/11) ; autre = tout relire
 OS_APRES_MORT = 900      # s : des ossements si vite apres une mort sont les siens
 # L'examen des ossements (ligne recopiee par PadUI) : le roi et depuis quand
 # il est mort. Deux examens a moins de 2 h pour le meme roi = la meme mort.
-EXAMEN = re.compile(r"ces restes sont ceux d['\u2019]une? (.+?) morte? voici environ (\d+) (minute|heure|jour)")
+# Ajout (22/11) : "mort voici moins d'1 heure" (roi tue depuis peu) = l'heure de l'examen.
+EXAMEN = re.compile(r"ces restes sont ceux d['\u2019]une? (.+?) morte? voici "
+                    r"(?:environ (\d+) (minute|heure|jour)|moins d['\u2019]1 heure)")
 UNITES = {"minute": 60, "heure": 3600, "jour": 86400}
 MEME_MORT = 7200
 # Les depots de la guilde (xiom.be/padui/deposer.php), lus avec le code du
@@ -153,6 +165,7 @@ def lire_journal(perso, rois):
     simples = {n.lower(): n for n in rois if " " not in n}
     composes = [(n.lower(), n) for n in rois if " " in n]
     combats, signes = {}, []
+    examens_vus = []    # chaque examen, meme ceux d'une mort deja datee
     region = cache.get("region", "")
     with open(chemin, "rb") as f:
         f.seek(debut)
@@ -177,7 +190,8 @@ def lire_journal(perso, rois):
             nom = next((n for c, n in composes if c == bas), None) or simples.get(bas)
             if nom:
                 t = time.mktime(time.strptime(m.group(1), "%Y/%m/%d %H:%M:%S"))
-                mort = t - int(e.group(2)) * UNITES[e.group(3)]
+                examens_vus.append(t)
+                mort = t - int(e.group(2)) * UNITES[e.group(3)] if e.group(2) else t
                 if not any(x["k"] == 4 and x["nom"] == nom and abs(x["t"] - mort) < MEME_MORT for x in evenements):
                     evenements.append({"t": mort, "k": 4, "nom": nom, "lieu": region, "examen": t})
             continue
@@ -221,7 +235,7 @@ def lire_journal(perso, rois):
                 evenements.append({"t": mort, "k": 2, "nom": nom, "lieu": ""})
     evenements.sort(key=lambda e: e["t"])
     # Les Ossements cibles pour l'examen : l'examen dit deja tout (le roi).
-    examens = [e["examen"] for e in evenements if e["k"] == 4 and "examen" in e]
+    examens = [e["examen"] for e in evenements if e["k"] == 4 and "examen" in e] + examens_vus
     evenements = [e for e in evenements if e["k"] != 3 or not any(0 <= x - e["t"] <= 120 for x in examens)]
     os.makedirs(os.path.dirname(cache_f), exist_ok=True)
     with open(cache_f, "w", encoding="utf-8") as f:
@@ -315,6 +329,10 @@ def main():
             print(f"introuvable : {icfg}")
             continue
         for n in lire_icfg(icfg):
+            # Deux examens a moins de 2 h pour le meme roi = la meme mort.
+            if n["k"] == 4 and any(c["k"] == 4 and c["nom"] == n["nom"] and abs(c["t"] - n["t"]) < MEME_MORT
+                                   for c in historique + nouvelles):
+                continue
             if (n["t"], n["k"], n["nom"]) not in connues:
                 connues.add((n["t"], n["k"], n["nom"]))
                 nouvelles.append(dict(n, perso=perso))
@@ -343,6 +361,9 @@ def main():
               f"{compte(journal, 1)} repérages, {compte(journal, 3)} ossements, {compte(journal, 4)} examens ; dépôts de la guilde ({etat}) : "
               f"{len(ajoutes)} événements en plus."]
     tout = sorted(historique + journal + ajoutes, key=lambda n: n["t"])
+    # Les Ossements cibles pour l'examen : l'examen dit deja tout (le roi).
+    examens = [n["examen"] for n in tout if n.get("examen")]
+    tout = [n for n in tout if n["k"] != 3 or not any(0 <= x - n["t"] <= 120 for x in examens)]
     if not tout:
         lignes.append("Rien encore : joue avec Environs ouvert ; les notes arrivent au lancement suivant du jeu.")
     else:
