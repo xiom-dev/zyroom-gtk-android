@@ -755,10 +755,12 @@ def _convertir(conditions, plan, d: dict, de: str, vers: str, marge: bool = Fals
         p = _vers_precraft_de(g, c.stat, c.value, de)
         op = c.operator if _croissant(g, c.stat, de) else _INVERSE[c.operator]
         if vers == "precraft":
-            if marge and op is proj.Operator.GREATER:
-                p += TOLERANCE
-            elif marge and op is proj.Operator.LESS:
-                p -= TOLERANCE
+            # Sans passer la borne : "100 %" demandait 100,01 de precraft, et
+            # la recette parfaite etait annoncee non tenue
+            if marge and op is proj.Operator.GREATER and p <= 100:
+                p = min(100.0, p + TOLERANCE)
+            elif marge and op is proj.Operator.LESS and p >= 0:
+                p = max(0.0, p - TOLERANCE)
             valeur = round(p, 6 if marge else 4)
         else:
             valeur = round(_depuis_precraft(g, c.stat, p, vers), 4)
@@ -767,18 +769,26 @@ def _convertir(conditions, plan, d: dict, de: str, vers: str, marge: bool = Fals
     return tuple(sortie), figees
 
 
+def _plein(conditions):
+    """"= 100 %" veut dire le maximum. Une egalite tolere un demi-point de
+    precraft : 99,83 % passait pour 100 %. Au maximum, on cherche donc ">"."""
+    return tuple(dataclasses.replace(c, operator=proj.Operator.GREATER, value=100.0)
+                 if c.is_set and c.operator is proj.Operator.EQUAL and abs(c.value - 100.0) < 1e-3
+                 else c for c in conditions)
+
+
 def _en_precraft(d: dict, plan, marge: bool = False):
     """Les conditions de la page, en precraft. Erreur si l'une ne se convertit
     pas (sa valeur en jeu ne depend pas des MP pour cet objet)."""
     conditions = _conditions(d)
     de = d.get("echelle") or "precraft"
     if de == "precraft":
-        return conditions
+        return _plein(conditions) if marge else conditions
     conditions, figees = _convertir(conditions, plan, d, de, "precraft", marge)
     if figees:
         raise EchelleError(", ".join(figees) + " : la valeur en jeu ne dépend pas des MP pour "
                            + plan.full_label + ". Retire cette condition, ou passe en précraft.")
-    return conditions
+    return _plein(conditions) if marge else conditions
 
 
 def _ecart_echelle(plan, c, ecart: float, d: dict) -> float:
