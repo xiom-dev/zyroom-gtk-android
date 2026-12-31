@@ -273,7 +273,15 @@ def ensemble(demande: str) -> str:
     et `petit`, le plan des petites."""
     d = json.loads(demande)
     grande = _recette(d)
-    petite = _petite(grande, plans[int(d["petit"])])
+    # 29/11 : les petites pieces deja composees par la page
+    # (d["petite"], cases au format de la page) passent avant celles
+    # deduites des grandes, sinon le simulateur ne montre plus sa recette.
+    cases = d.get("petite")
+    if cases:
+        petite = _recette({"plan": int(d["petit"]), "cases": cases,
+                           "commentaire": grande.comment})
+    else:
+        petite = _petite(grande, plans[int(d["petit"])])
     return json.dumps({"plans": _pieces_ensemble(
         grande, petite, int(d.get("qualite", 250)), bool(d.get("rite")),
         int(d.get("qformule", 0)))}, ensure_ascii=False)
@@ -573,6 +581,18 @@ def _signature(lieu: str, d: dict) -> str:
 def _nb_pieces(plan) -> int:
     """Pieces d'une armure complete faites avec ce plan : une par variante."""
     return len(list(postcraft.options_of(plan.id)) or [0])
+
+
+def _a_faire(d: dict, plan, petit) -> tuple:
+    """Pieces a fabriquer (grandes, petites) que le stock doit couvrir : celles
+    que la page demande (une armure deja en partie faite), sinon toutes en
+    armure complete et une seule pour un plan seul."""
+    def borne(cle, p, defaut):
+        v = d.get(cle)
+        return min(max(int(v), 1), _nb_pieces(p)) if v else defaut
+    if petit:
+        return borne("nb", plan, _nb_pieces(plan)), borne("nb_petit", petit, _nb_pieces(petit))
+    return borne("nb", plan, 1), 1
 
 
 def _conditions(d: dict):
@@ -896,7 +916,7 @@ class EvolverEnsemble(Evolver):
         boost = precraft_boost(averages, offset)
         matches = True
         if self.settings.forced_color is not None and colors:
-            dominant = max(colors.items(), key=lambda item: (item[1], -int(item[0])))[0]
+            dominant = max(colors.items(), key=lambda item: (item[1], -item[0].game_rank))[0]
             matches = dominant is self.settings.forced_color
         s = self.settings
         return precraft, evaluate(precraft, self._conditions, average, matches,
@@ -977,7 +997,7 @@ async def evoluer(demande: str, avancer) -> str:
     stock = _stock(d)
     if stock is not None:
         if petit:
-            n_grandes, n_petites = _nb_pieces(plan), _nb_pieces(petit)
+            n_grandes, n_petites = _a_faire(d, plan, petit)
 
             def unites(genome):
                 compte: dict = {}
@@ -989,9 +1009,11 @@ async def evoluer(demande: str, avancer) -> str:
                         compte[cle] = compte.get(cle, 0) + q * n_petites
                 return compte
         else:
+            n_grandes = _a_faire(d, plan, None)[0]
+
             def unites(genome):
                 compte: dict = {}
-                _unites(genome, moteur.pools, compte)
+                _unites(genome, moteur.pools, compte, n_grandes)
                 return compte
         _brider(moteur, stock, unites)
     if race is None and choix != MARAUDEUR:
@@ -1020,8 +1042,9 @@ def _rendu_evo(solution, d, plan, petit, projet, stock, choix) -> dict:
     # tient du hasard, la recherche n'en a pas tenu compte.
     recette.bonus = "" if petit else _bonus(plan, d)
     if stock is not None:
-        faites = ([(recette, _nb_pieces(plan)), (_petite(recette, petit), _nb_pieces(petit))]
-                  if petit else [(recette, 1)])
+        n_grandes, n_petites = _a_faire(d, plan, petit)
+        faites = ([(recette, n_grandes), (_petite(recette, petit), n_petites)]
+                  if petit else [(recette, n_grandes)])
         trop = _exces_recettes(faites, stock)
         if trop:
             return json.loads(_hall_insuffisant(trop))
