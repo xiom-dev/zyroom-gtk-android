@@ -23,7 +23,9 @@ from kipeecraft.core.craft import Ingredient, Recipe, compute_precraft, precraft
 from kipeecraft.core.craft import JEWEL_GROUPS
 from kipeecraft.core.enums import Color, Ecosystem, Grade, Origin, Part, Stat, Tier
 from kipeecraft.core.evolver import (TOLERANCE, Evolver, EvolverError, Memo, Score, Settings,
-                                     build_pools, deficit, evaluate, tolerance_for)
+                                     build_pools, deficit, evaluate, part_choices,
+                                     tolerance_for)
+from kipeecraft.core.evolver import _passes_filter as passes_filter
 from kipeecraft.core.wizard import (MODIFIERS, Choices, Level, Sources, Wish, Wizard, WizardError,
                                     target_bounds, target_range)
 from kipeecraft.core.jeweler import (Jeweler, JewelerError, JewelerSettings,
@@ -826,6 +828,11 @@ def _projet_evolver(d: dict, marge: bool = False) -> proj.EvolverProject:
                            use_ignored=bool(d.get("ecartes")))
     # build_evolver ne l'ecrit pas ; la cle est celle de l'original.
     p.raw["CB_force_boost"] = str(int(bool(d.get("boost"))))
+    filtres = d.get("filtres", ())
+    if any(int(f.get("nb") or 0) for f in filtres):
+        p.raw[CLE_LIGNES] = json.dumps(
+            [{"nb": int(f.get("nb") or 0), "plus": _filtres_vers_page(map(_filtre, f.get("plus") or ()))}
+             for f in filtres], separators=(",", ":"))
     return p
 
 
@@ -846,6 +853,20 @@ def kce_vers_page(texte: str, options: str = "{}") -> str:
                       ensure_ascii=False)
 
 
+def _avec_lignes(p) -> list:
+    """Les filtres d'un .kce, avec les MP par piece s'il en porte."""
+    filtres = _filtres_vers_page(p.filters)
+    try:
+        for f, x in zip(filtres, json.loads(p.raw.get(CLE_LIGNES) or "[]")):
+            nb = min(max(int(x.get("nb") or 0), 0), LIGNES_MAX)
+            if nb:
+                f["nb"] = nb
+                f["plus"] = _filtres_vers_page(map(_filtre, x.get("plus") or ()))[:LIGNES_MAX - 1]
+    except (ValueError, TypeError, AttributeError):
+        pass                     # un .kce abime a la main : ses filtres simples restent
+    return filtres
+
+
 def _evolver_vers_page(p: proj.EvolverProject, options: dict | None = None) -> dict:
     """Un projet pour la page. Ses conditions sont en precraft ; si la page est
     en valeurs du jeu (options["echelle"]), elles y sont converties, sauf
@@ -859,7 +880,7 @@ def _evolver_vers_page(p: proj.EvolverProject, options: dict | None = None) -> d
             conditions, echelle = converties, voulue
     return {
         "plan": p.pattern_id, "conditions": _conditions_vers_page(conditions), "echelle": echelle,
-        "filtres": _filtres_vers_page(p.filters), "maitre": _maitre_vers_page(p.master_filter),
+        "filtres": _avec_lignes(p), "maitre": _maitre_vers_page(p.master_filter),
         "qmin": max(0, p.min_quality), "qmax": max(0, p.max_quality),
         "couleur": p.forced_color, "ecartes": p.use_ignored, "boost": p.prefer_boost,
     }
@@ -962,6 +983,245 @@ class EvolverEnsemble(Evolver):
         return outcome
 
 
+# ------------------------------------------------------------------ MP par piece
+#
+# "Nombre de MP" (31/12) : pour chaque piece, le joueur peut
+# fixer combien de MP differentes la composent (1 a 5), et filtrer chacune a
+# part. La recette emploie alors exactement une MP par ligne de filtres, toutes
+# differentes ; la recherche ne choisit que les MP et le dosage. Une ligne
+# laissee vide, c'est "une autre MP que celles des lignes remplies".
+
+LIGNES_MAX = 5
+#: Cle ajoutee au .kce pour ces lignes ; l'original ne connait qu'un filtre.
+CLE_LIGNES = "KCW_Lignes"
+
+
+def _filtre(f: dict):
+    return proj.MaterialFilter(**{k: int(f.get(k) or 0) for k in
+                               ("grade", "ecosystem", "name", "type", "color", "origin")})
+
+
+def _lignes_demandees(d: dict, plan) -> list:
+    """Piece par piece : None (libre) ou la liste des filtres de ses MP."""
+    filtres = d.get("filtres", ())
+    sortie = []
+    for i in range(len(plan.parts)):
+        f = filtres[i] if i < len(filtres) else {}
+        nb = min(max(int(f.get("nb") or 0), 0), LIGNES_MAX)
+        lignes = [_filtre(x) for x in [f, *(f.get("plus") or ())][:nb]]
+        lignes += [proj.MaterialFilter()] * (nb - len(lignes))
+        sortie.append(lignes or None)
+    return sortie
+
+
+def _representants(lignes) -> list | None:
+    """Une MP differente par ligne, ou None si c'est impossible (couplage)."""
+    pris: dict = {}
+
+    def placer(i, vus) -> bool:
+        for cle in sorted(lignes[i]):
+            if cle in vus:
+                continue
+            vus.add(cle)
+            if cle not in pris or placer(pris[cle], vus):
+                pris[cle] = i
+                return True
+        return False
+
+    for i in range(len(lignes)):
+        if not placer(i, set()):
+            return None
+    return [cle for cle, _i in sorted(pris.items(), key=lambda x: x[1])]
+
+
+def _catalogues(d: dict, plan, projet, choix: int, petit=None):
+    """Les MP permises, piece par piece, et les lignes de chaque piece : None
+    (libre) ou, ligne par ligne, les cles des MP qui y vont."""
+    demandees = _lignes_demandees(d, plan)
+    filtres = [proj.MaterialFilter() if x else f for f, x in zip(projet.filters, demandees)]
+    pools = build_pools(plan, database, filters=filtres, master=projet.master_filter,
+                        use_ignored=projet.use_ignored, min_quality=projet.min_quality,
+                        max_quality=projet.max_quality)
+    pools = _filtrer(pools, plan, d.get("liste_ecartes", ()),
+                     set(d["permis"]) if d.get("permis") is not None else None,
+                     projet.use_ignored)
+    race = RACES.get(choix)
+    if choix != MARAUDEUR:
+        pools = _du_pays(pools, plan, race)
+    if not any(demandees):
+        return pools, None
+
+    lignes, reduits = [], []
+    for i, (pp, pool, voulues) in enumerate(zip(plan.parts, pools, demandees)):
+        if not voulues:
+            lignes.append(None)
+            reduits.append(pool)
+            continue
+        nom = pp.part.label
+        unites = min(pp.quantity, petit.parts[i].quantity) if petit else pp.quantity
+        if len(voulues) > unites:
+            raise EvolverError(f"{nom} : {len(voulues)} MP demandées pour {unites} unités"
+                               + (" (petites pièces)" if petit else ""))
+        noms, types = part_choices(database, pp.part)
+        remplies = [f for f in voulues if not f.is_empty]
+        cles = []
+        for n, f in enumerate(voulues, 1):
+            if f.is_empty:
+                ligne = frozenset(m.legacy_key for m in pool
+                                  if not any(passes_filter(m, g, noms, types) for g in remplies))
+            else:
+                ligne = frozenset(m.legacy_key for m in pool if passes_filter(m, f, noms, types))
+            if not ligne:
+                raise EvolverError(f"{nom}, MP n° {n} : aucun matériau ne passe les filtres")
+            cles.append(ligne)
+        if _representants(cles) is None:
+            raise EvolverError(f"{nom} : pas assez de MP différentes pour en mettre {len(voulues)}")
+        lignes.append(tuple(cles))
+        union = frozenset().union(*cles)
+        reduits.append(tuple(m for m in pool if m.legacy_key in union))
+
+    if choix != MARAUDEUR and race is None:
+        # Un seul pays par recette : ne garder que ceux qui remplissent tout
+        possibles = set()
+        for pays in PAYS:
+            permises = [{m.legacy_key for m in pool if m.ecosystem in (pays, Ecosystem.PRIME_ROOTS)}
+                        for pool in reduits]
+            if all(p and (x is None or _representants([y & p for y in x]) is not None)
+                   for p, x in zip(permises, lignes)):
+                possibles.add(pays)
+        if not possibles:
+            raise EvolverError("ces MP ne vont pas ensemble : aucun pays (avec les Primes Racines) "
+                               "ne fournit toutes celles demandées, et le jeu refuse de mélanger "
+                               "deux pays")
+        possibles.add(Ecosystem.PRIME_ROOTS)
+        reduits = [tuple(m for m in pool if m.ecosystem in possibles) for pool in reduits]
+        gardees = [{m.legacy_key for m in pool} for pool in reduits]
+        lignes = [x and tuple(y & g for y in x) for x, g in zip(lignes, gardees)]
+    return tuple(reduits), tuple(lignes)
+
+
+class _ParLignes:
+    """L'Evolver quand le nombre de MP d'une piece est fixe : chaque piece
+    reglee garde, a tout moment, une MP differente par ligne de filtres."""
+
+    def poser_lignes(self, lignes) -> None:
+        self._lignes = []
+        self._secours = []
+        for pool, x in zip(self.pools, lignes):
+            if x is None:
+                self._lignes.append(None)
+                self._secours.append(None)
+                continue
+            rangs = {m.legacy_key: i for i, m in enumerate(pool)}
+            self._lignes.append(tuple(tuple(sorted(rangs[c] for c in y)) for y in x))
+            self._secours.append([rangs[c] for c in _representants(x)])
+        self._dans = [x and tuple(frozenset(y) for y in x) for x in self._lignes]
+
+    def _random_gene(self, index: int):
+        lignes = self._lignes[index]
+        if lignes is None:
+            return super()._random_gene(index)
+        rng = self._random
+        choix = None
+        for _ in range(10):
+            essai = [rng.choice(x) for x in lignes]
+            if len(set(essai)) == len(essai):
+                choix = essai
+                break
+        choix = choix or self._secours[index]
+        reste = self.quantities[index] - len(choix)
+        return tuple(sorted(choix + [rng.choice(choix) for _ in range(reste)]))
+
+    def _associer(self, rangs, index: int) -> list:
+        """Les MP d'une piece, rangees dans l'ordre des lignes."""
+        dans = self._dans[index]
+
+        def suite(i, libres):
+            if i == len(dans):
+                return []
+            for r in libres:
+                if r in dans[i]:
+                    fin = suite(i + 1, [x for x in libres if x != r])
+                    if fin is not None:
+                        return [r, *fin]
+            return None
+
+        return suite(0, list(rangs))
+
+    def _bouger(self, gene, index: int):
+        """Un petit pas : une unite passe d'une MP a l'autre, ou une MP cede
+        toutes les siennes a une autre de sa ligne."""
+        rng = self._random
+        compte: dict = {}
+        for r in gene:
+            compte[r] = compte.get(r, 0) + 1
+        riches = [r for r, n in compte.items() if n > 1]
+        if len(compte) > 1 and riches and rng.random() < 0.5:
+            de = rng.choice(riches)
+            vers = rng.choice([r for r in compte if r != de])
+            compte[de] -= 1
+            compte[vers] += 1
+        else:
+            places = self._associer(compte, index)
+            i = rng.randrange(len(places))
+            neuf = rng.choice(self._lignes[index][i])
+            if neuf in compte:
+                return gene
+            compte[neuf] = compte.pop(places[i])
+        return tuple(sorted(r for r, n in compte.items() for _ in range(n)))
+
+    def _mutate(self, genome):
+        rng = self._random
+        genes = list(genome)
+        for index, gene in enumerate(genes):
+            if rng.random() >= self.settings.mutation_rate:
+                continue
+            if self._lignes[index] is not None:
+                for _ in range(rng.randint(1, 3)):
+                    gene = self._bouger(gene, index)
+                genes[index] = gene
+                continue
+            units = list(gene)
+            for _ in range(rng.randint(1, min(3, len(units)))):
+                units[rng.randrange(len(units))] = rng.randrange(len(self.pools[index]))
+            genes[index] = self._trim(tuple(sorted(units)), index)
+        if tuple(genes) == genome:
+            index = rng.randrange(len(genes))
+            genes[index] = self._random_gene(index)
+        return tuple(genes)
+
+    def _improve(self, genome):
+        rng = self._random
+        index = rng.randrange(len(genome))
+        gene = genome[index]
+        position = rng.randrange(len(gene))
+        best, best_key = genome, self._measure(genome)[1].key
+        for _ in range(self.settings.local_tries):
+            if self._lignes[index] is not None:
+                essai = self._bouger(gene, index)
+            else:
+                units = list(gene)
+                units[position] = rng.randrange(len(self.pools[index]))
+                essai = self._trim(tuple(sorted(units)), index)
+            variant = genome[:index] + (essai,) + genome[index + 1:]
+            key = self._measure(variant)[1].key
+            if key < best_key:
+                best_key, best = key, variant
+        return best
+
+
+class EvolverLignes(_ParLignes, Evolver):
+    pass
+
+
+class EvolverEnsembleLignes(_ParLignes, EvolverEnsemble):
+    def perdues(self, genome) -> int:
+        """MP qu'une piece reglee perd en passant aux petites pieces."""
+        return sum(len(set(gene)) - len(petit)
+                   for gene, petit, x in zip(genome, self._reduit(genome), self._lignes)
+                   if x is not None)
+
+
 async def evoluer(demande: str, avancer) -> str:
     """Cherche une recette qui tient les conditions (pourcentages de precraft)."""
     d = json.loads(demande)
@@ -980,18 +1240,16 @@ async def evoluer(demande: str, avancer) -> str:
         return json.dumps({"erreur": f"{plan.full_label} ne porte pas "
                            + ", ".join(c.stat.label for c in manquent)}, ensure_ascii=False)
     try:
-        pools = build_pools(plan, database, filters=projet.filters,
-                            master=projet.master_filter, use_ignored=projet.use_ignored,
-                            min_quality=projet.min_quality, max_quality=projet.max_quality)
-        pools = _filtrer(pools, plan, d.get("liste_ecartes", ()),
-                         set(d["permis"]) if d.get("permis") is not None else None,
-                         projet.use_ignored)
         choix = int(d.get("race") or 0)
         race = RACES.get(choix)
-        if choix != MARAUDEUR:
-            pools = _du_pays(pools, plan, race)
         petit = plans[int(d["petit"])] if d.get("petit") is not None else None
-        moteur = EvolverEnsemble(reglages, pools, petit) if petit else Evolver(reglages, pools)
+        pools, lignes = _catalogues(d, plan, projet, choix, petit)
+        if lignes:
+            moteur = (EvolverEnsembleLignes(reglages, pools, petit) if petit
+                      else EvolverLignes(reglages, pools))
+            moteur.poser_lignes(lignes)
+        else:
+            moteur = EvolverEnsemble(reglages, pools, petit) if petit else Evolver(reglages, pools)
     except EvolverError as exc:
         return json.dumps({"erreur": str(exc)}, ensure_ascii=False)
     stock = _stock(d)
@@ -1016,6 +1274,9 @@ async def evoluer(demande: str, avancer) -> str:
                 _unites(genome, moteur.pools, compte, n_grandes)
                 return compte
         _brider(moteur, stock, unites)
+    if lignes and petit:
+        # Les petites pieces gardent toutes les MP demandees
+        _penaliser(moteur, moteur.perdues)
     if race is None and choix != MARAUDEUR:
         # Race indifferente : le pays est libre, mais un seul
         _penaliser(moteur, lambda x: _hors_pays(x, moteur.pools))
@@ -1024,6 +1285,12 @@ async def evoluer(demande: str, avancer) -> str:
                     lambda s: _rendu_evo(s, d, plan, petit, projet, stock, choix))
     if moteur.best is None:
         return json.dumps({"erreur": "aucune recette trouvée"})
+    if lignes and petit and moteur.perdues(tuple(
+            tuple(sorted(r for r, m in enumerate(pool) for i in case
+                         if i.material is m for _ in range(i.quantity)))
+            for pool, case in zip(moteur.pools, moteur.best.recipe.slots))):
+        return json.dumps({"erreur": "les petites pièces n'ont pas assez d'unités pour garder "
+                           "toutes les MP demandées : demande-en moins"}, ensure_ascii=False)
     return json.dumps(_rendu_evo(moteur.best, d, plan, petit, projet, stock, choix),
                       ensure_ascii=False)
 
